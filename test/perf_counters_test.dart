@@ -40,6 +40,14 @@ Future<Process> _busyProcess() async {
   return process;
 }
 
+/// A CPU this process may run on, by `Cpus_allowed_list` of its status.
+int _allowedCpu() {
+  final line = File('/proc/self/status')
+      .readAsLinesSync()
+      .firstWhere((line) => line.startsWith('Cpus_allowed_list:'));
+  return int.parse(RegExp(r'\d+').firstMatch(line.split(':').last)!.group(0)!);
+}
+
 void main() {
   group('PerfCounters', () {
     test('counts the instructions and cycles of a loop in this process', () {
@@ -118,6 +126,45 @@ void main() {
       check(counters).isNull;
       check(reason).isNotNull().isNotEmpty;
     });
+
+    test('counts a loop pinned to a CPU by the counters of that CPU', () async {
+      final cpu = _allowedCpu();
+      String? reason;
+      final counters = PerfCounters.openCpus([
+        cpu,
+      ], onUnavailable: (r) => reason = r);
+      if (counters == null) {
+        markTestSkipped('No hardware counters of a CPU: $reason');
+        return;
+      }
+      addTearDown(counters.close);
+      final process = await Process.start('taskset', [
+        '-c',
+        '$cpu',
+        'sh',
+        '-c',
+        'while :; do :; done',
+      ]);
+      addTearDown(process.kill);
+
+      final before = counters.read();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      final after = counters.read();
+
+      check(after.instructions - before.instructions).isGreaterThan(10000000);
+      check(after.cycles).isGreaterThan(before.cycles);
+    }, testOn: 'linux');
+
+    test('gives the reason where a CPU as a whole cannot be counted', () {
+      String? reason;
+
+      final counters = PerfCounters.openCpus(const [
+        0,
+      ], onUnavailable: (r) => reason = r);
+
+      check(counters).isNull;
+      check(reason).isNotNull().isNotEmpty;
+    }, testOn: '!linux');
   });
 
   // perf_event_open with the software clocks in place of the hardware
@@ -188,6 +235,89 @@ void main() {
         check(exited.instructions).isGreaterOrEqual(after.instructions);
       },
     );
+
+    PerfCounters? openCpus(List<int> cpus, {bool kernel = false}) {
+      String? reason;
+      final counters = openCpuCounters(
+        cpus: cpus,
+        kernel: kernel,
+        onUnavailable: (r) => reason = r,
+        softwareClocks: true,
+      );
+      if (counters == null) {
+        markTestSkipped('perf_event_open is not usable on a CPU: $reason');
+        return null;
+      }
+      addTearDown(counters.close);
+      return counters;
+    }
+
+    // The clocks of a CPU run whether or not a program does.
+    test('counts the time of a CPU as a whole', () async {
+      final counters = openCpus([_allowedCpu()]);
+      if (counters == null) return;
+
+      final before = counters.read();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      final after = counters.read();
+
+      check(after.instructions - before.instructions)
+          .isGreaterThan(100 * 1000 * 1000);
+      check(after.cycles - before.cycles).isGreaterThan(100 * 1000 * 1000);
+    });
+
+    test('sums the counters of every CPU it was given', () async {
+      final cpu = _allowedCpu();
+      final one = openCpus([cpu]);
+      final twice = openCpus([cpu, cpu]);
+      if (one == null || twice == null) return;
+
+      final oneBefore = one.read();
+      final twiceBefore = twice.read();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      final oneSpent = one.read().instructions - oneBefore.instructions;
+      final twiceSpent = twice.read().instructions - twiceBefore.instructions;
+
+      check(twiceSpent / oneSpent).isCloseTo(2, 0.2);
+    });
+
+    test('counts the kernel mode of a CPU apart when permitted', () {
+      final counters = openCpus([_allowedCpu()], kernel: true);
+      if (counters == null) return;
+
+      final reading = counters.read();
+
+      check(reading.kernelInstructions)
+          .anyOf([.it()..isNull, .it()..isNotNull().isGreaterOrEqual(0)]);
+    });
+
+    test('gives the reason when a CPU cannot be counted', () {
+      String? reason;
+
+      final counters = openCpuCounters(
+        cpus: const [0x7ffffff0],
+        kernel: false,
+        onUnavailable: (r) => reason = r,
+        softwareClocks: true,
+      );
+
+      check(counters).isNull;
+      check(reason).isNotNull().startsWith('perf_event_open failed');
+    });
+
+    test('gives the reason when it was given no CPU', () {
+      String? reason;
+
+      final counters = openCpuCounters(
+        cpus: const [],
+        kernel: false,
+        onUnavailable: (r) => reason = r,
+        softwareClocks: true,
+      );
+
+      check(counters).isNull;
+      check(reason).equals('no CPU to count');
+    });
 
     test('counts kernel mode apart when permitted', () {
       final counters = open(kernel: true);

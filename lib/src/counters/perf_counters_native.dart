@@ -48,6 +48,36 @@ PerfCounters? openPerfCounters({
   return open();
 }
 
+/// Opens the counters of [cpus] as a whole through `perf_event_open`, which
+/// only Linux has.
+///
+/// [softwareClocks] is as for [openPerfCounters].
+PerfCounters? openCpuCounters({
+  required List<int> cpus,
+  required bool kernel,
+  required void Function(String reason)? onUnavailable,
+  @visibleForTesting bool softwareClocks = false,
+}) {
+  if (!Platform.isLinux) {
+    onUnavailable?.call(
+      'no counters of a CPU as a whole on ${Platform.operatingSystem}',
+    );
+    return null;
+  }
+  for (final symbol in const ['syscall', '__errno_location']) {
+    if (!_libc.providesSymbol(symbol)) {
+      onUnavailable?.call('the C library has no $symbol');
+      return null;
+    }
+  }
+  return _PerfEventCounters.openCpus(
+    cpus,
+    kernel: kernel,
+    onUnavailable: onUnavailable,
+    softwareClocks: softwareClocks,
+  );
+}
+
 final DynamicLibrary _libc = DynamicLibrary.process();
 
 final Pointer<Void> Function(int, int) _calloc = _libc
@@ -131,9 +161,9 @@ final class _Event(final int fd) {
   int last = 0;
 }
 
-/// `perf_event_open` counters for instructions and cycles on every thread of
-/// the processes, in user mode and, when asked for and permitted, in kernel
-/// mode.
+/// `perf_event_open` counters for instructions and cycles, in user mode and,
+/// when asked for and permitted, in kernel mode. They sit on every thread of
+/// a set of processes, or on a set of CPUs for whatever runs there.
 final class _PerfEventCounters(
   final Pointer<Uint64> _words, {
   required final bool softwareClocks,
@@ -217,6 +247,31 @@ final class _PerfEventCounters(
     required bool kernel,
     required void Function(String reason)? onUnavailable,
     required bool softwareClocks,
+  }) => _open(
+    kernel: kernel,
+    onUnavailable: onUnavailable,
+    softwareClocks: softwareClocks,
+    openAll: (counters, number) => counters._openThreads(number, pids),
+  );
+
+  static PerfCounters? openCpus(
+    List<int> cpus, {
+    required bool kernel,
+    required void Function(String reason)? onUnavailable,
+    required bool softwareClocks,
+  }) => _open(
+    kernel: kernel,
+    onUnavailable: onUnavailable,
+    softwareClocks: softwareClocks,
+    openAll: (counters, number) => counters._openCpus(number, cpus),
+  );
+
+  /// The counters [openAll] opens, which returns why it failed, or null.
+  static PerfCounters? _open({
+    required bool kernel,
+    required void Function(String reason)? onUnavailable,
+    required bool softwareClocks,
+    required String? Function(_PerfEventCounters counters, int number) openAll,
   }) {
     final number = _perfEventOpen;
     if (number == null) {
@@ -227,7 +282,7 @@ final class _PerfEventCounters(
       _calloc(_attrSize ~/ sizeOf<Uint64>(), sizeOf<Uint64>()).cast(),
       softwareClocks: softwareClocks,
     ).._kernel = kernel;
-    final failure = counters._openThreads(number, pids);
+    final failure = openAll(counters, number);
     if (failure != null) {
       counters.close();
       onUnavailable?.call(failure);
@@ -249,7 +304,7 @@ final class _PerfEventCounters(
         for (final tid in _threads(pid)) {
           if (!seen.add(tid)) continue;
           added = true;
-          final failure = _openThread(number, tid);
+          final failure = _openTarget(number, pid: tid, cpu: -1);
           if (failure != null) return failure;
         }
       }
@@ -270,10 +325,32 @@ final class _PerfEventCounters(
     }
   }
 
-  String? _openThread(int number, int tid) {
-    const user = _flagInherit | _flagExcludeKernel | _flagExcludeHv;
-    const kernel = _flagInherit | _flagExcludeUser | _flagExcludeHv;
-    final instructions = _openEvent(number, _configInstructions, user, tid);
+  /// Opens the counters of every CPU of [cpus] and returns why that failed,
+  /// or null.
+  String? _openCpus(int number, List<int> cpus) {
+    for (final cpu in cpus) {
+      final failure = _openTarget(number, pid: -1, cpu: cpu);
+      if (failure != null) return failure;
+    }
+    if (_userInstructions.isEmpty) return 'no CPU to count';
+    return null;
+  }
+
+  /// Opens the counters of thread [pid] on whichever CPU it runs, or with
+  /// [pid] -1 those of [cpu] for whatever runs there.
+  String? _openTarget(int number, {required int pid, required int cpu}) {
+    // A thread hands its counters on to the threads it starts. A CPU has
+    // nobody to hand them to.
+    final inherit = pid < 0 ? 0 : _flagInherit;
+    final user = inherit | _flagExcludeKernel | _flagExcludeHv;
+    final kernel = inherit | _flagExcludeUser | _flagExcludeHv;
+    final instructions = _openEvent(
+      number,
+      _configInstructions,
+      user,
+      pid,
+      cpu,
+    );
     if (instructions < 0) {
       final errno = _errnoLocation().value;
       // The thread exited since the listing.
@@ -282,7 +359,7 @@ final class _PerfEventCounters(
           '${_hint(errno)}';
     }
     _userInstructions.add(_Event(instructions));
-    final cycles = _openEvent(number, _configCycles, user, tid);
+    final cycles = _openEvent(number, _configCycles, user, pid, cpu);
     if (cycles < 0) {
       final errno = _errnoLocation().value;
       if (errno == _esrch) return null;
@@ -294,11 +371,12 @@ final class _PerfEventCounters(
       number,
       _configInstructions,
       kernel,
-      tid,
+      pid,
+      cpu,
     );
     final kernelCycles = kernelInstructions < 0
         ? -1
-        : _openEvent(number, _configCycles, kernel, tid);
+        : _openEvent(number, _configCycles, kernel, pid, cpu);
     if (kernelInstructions < 0 || kernelCycles < 0) {
       if (_errnoLocation().value == _esrch) return null;
       // Kernel mode takes more privilege than user mode. Without it the
@@ -314,7 +392,7 @@ final class _PerfEventCounters(
     return null;
   }
 
-  int _openEvent(int number, int config, int flags, int tid) {
+  int _openEvent(int number, int config, int flags, int pid, int cpu) {
     for (var i = 0; i < _attrSize ~/ sizeOf<Uint64>(); i++) {
       _words[i] = 0;
     }
@@ -323,8 +401,8 @@ final class _PerfEventCounters(
     _words[_attrConfigWord] = config;
     _words[_attrReadFormatWord] = _readFormat;
     _words[_attrFlagsWord] = flags;
-    // Any CPU, no group.
-    return _syscall(number, _words.cast(), tid, -1, -1, _openCloexec);
+    // No group.
+    return _syscall(number, _words.cast(), pid, cpu, -1, _openCloexec);
   }
 
   static String _hint(int errno) => switch (errno) {

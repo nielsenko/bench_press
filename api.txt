@@ -192,6 +192,7 @@ package:bench_press/bench_press.dart:
     toString (method: String Function())
   PerfCounters (class extends Object, abstract, interface):
     open (static method: PerfCounters? Function({bool kernel, void Function(String)? onUnavailable, List<int>? pids}))
+    openCpus (static method: PerfCounters? Function(List<int>, {bool kernel, void Function(String)? onUnavailable}))
     modes (getter: String)
     source (getter: String)
     close (method: void Function())

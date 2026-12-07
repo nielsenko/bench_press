@@ -354,6 +354,14 @@ entrypoint to leave the counters closed.
 processes, with kernel mode apart on Linux, for harnesses that measure a server
 from outside.
 
+On Linux `PerfCounters.openCpus([...], kernel: true)` counts a set of CPUs as a
+whole in place of the threads of a process. The kernel saves and restores the
+counters of a thread each time it sleeps and wakes, which is slow on a virtual
+machine and is charged to the thread, so a server that sleeps often serves fewer
+requests while its threads are counted. A counter of a CPU costs the server
+nothing. Pin the server to those CPUs and keep everything else off them, and
+set `kernel.perf_event_paranoid` to `0` or below.
+
 ### CI Integration
 
 ```yaml

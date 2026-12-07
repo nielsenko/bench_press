@@ -17,6 +17,12 @@
   `onUnavailable`, where the machine exposes no PMU, the process lacks the
   permission, or the target is JavaScript or WebAssembly.
 
+- Added `PerfCounters.openCpus`, the counters of a set of CPUs as a whole on
+  Linux (`perf_event_open` with a CPU in place of a thread, which takes
+  `kernel.perf_event_paranoid` at `0` or below). They count a program pinned to
+  those CPUs without the save and restore of a counter at every sleep and wake
+  of a counted thread.
+
 - Every measurement batch now reads the hardware counters of the process, where
   `PerfCounters.open` finds any, outside the timed region. Each trial records
   instructions retired and CPU cycles per operation beside its latency:
